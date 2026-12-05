@@ -224,3 +224,13 @@ fn current_location_is_kept_and_routed_from() {
     let out = run(&config, &["--current", "Away 5 December"]);
     assert!(stderr(&out).contains("expected 'City, start date - end date'"), "{}", stderr(&out));
 }
+
+#[test]
+fn flight_rows_show_time_at_the_connection() {
+    let config = config_file("stops.toml", &CONFIG.replace("jet_hours = 3.0", "jet_hours = 3.0\nstop_hours = 1.5\njet_stop_hours = 0.5"));
+    let pin = ["--pin", "away:2027-01-10..2027-01-12"];
+    let text = stdout(&run(&config, &pin));
+    assert!(text.contains("    10 Jan  Home -> Away via Singapore or Tokyo (1.5h stop), 4.0h total (2.5h flying)"), "{text}");
+    let text = stdout(&run(&config, &["--own-jet", pin[0], pin[1]]));
+    assert!(text.contains("    13 Jan  Away -> Home via Singapore or Tokyo (0.5h stop), 3.0h total (2.5h flying)"), "{text}");
+}

@@ -181,19 +181,28 @@ fn report(cfg: &Config, problem: &solver::Problem, sol: &solver::Solution) -> Re
             }
         };
         if let Some(p) = prev.filter(|&p| p != city) {
-            let (leg, via) = if p == trip_node {
-                (cfg.trip_hours(trip_on(from - 1), city)?, &[][..])
+            let (leg, via, stop) = if p == trip_node {
+                (cfg.trip_hours(trip_on(from - 1), city)?, &[][..], None)
             } else if city == trip_node {
-                (cfg.trip_hours(trip_on(from), p)?, &[][..])
+                (cfg.trip_hours(trip_on(from), p)?, &[][..], None)
             } else {
-                (hours[p][city], cfg.via(p, city))
+                (hours[p][city], cfg.via(p, city), cfg.stop_hours(p, city))
             };
             flights += 1;
             flight_hours += leg;
-            let via = if via.is_empty() { String::new() } else { format!(" via {}", via.join(" or ")) };
+            // "via New York (3.0h stop), 23.5h total (20.5h flying)"
+            let via = match (via.is_empty(), stop) {
+                (true, _) => String::new(),
+                (false, None) => format!(" via {}", via.join(" or ")),
+                (false, Some(s)) => format!(" via {} ({s:.1}h stop)", via.join(" or ")),
+            };
+            let total = match stop.filter(|_| !via.is_empty()) {
+                Some(s) => format!("{leg:.1}h total ({:.1}h flying)", leg - s),
+                None => format!("{leg:.1}h"),
+            };
             let estimate = if p == trip_node || city == trip_node { "~" } else { "" };
             println!(
-                "    {}  {} -> {}{via}, {estimate}{leg:.1}h",
+                "    {}  {} -> {}{via}, {estimate}{total}",
                 cfg.date(from).format("%d %b"),
                 place(p, from.saturating_sub(1)),
                 place(city, from)

@@ -143,6 +143,10 @@ pub struct Flight {
     /// Where the route connects; several entries are alternatives.
     #[serde(default)]
     pub via: Vec<String>,
+    /// Hours on the ground at the connection, already included in `hours`.
+    pub stop_hours: Option<f64>,
+    /// The same for `jet_hours`. Defaults to `stop_hours`.
+    pub jet_stop_hours: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -353,14 +357,22 @@ impl Config {
         Ok(cost)
     }
 
-    /// Connection points on the route between two cities, in either direction.
-    pub fn via(&self, a: usize, b: usize) -> &[String] {
+    /// The configured route between two cities, in either direction.
+    fn route(&self, a: usize, b: usize) -> Option<&Flight> {
         let (a, b) = (&self.cities[a].id, &self.cities[b].id);
         let is = |x: &String, y: &String| x.eq_ignore_ascii_case(y);
-        self.flights
-            .iter()
-            .find(|f| (is(&f.a, a) && is(&f.b, b)) || (is(&f.a, b) && is(&f.b, a)))
-            .map_or(&[], |f| &f.via)
+        self.flights.iter().find(|f| (is(&f.a, a) && is(&f.b, b)) || (is(&f.a, b) && is(&f.b, a)))
+    }
+
+    /// Connection points on the route between two cities.
+    pub fn via(&self, a: usize, b: usize) -> &[String] {
+        self.route(a, b).map_or(&[], |f| &f.via)
+    }
+
+    /// Hours spent on the ground at the connection, if the route has one.
+    pub fn stop_hours(&self, a: usize, b: usize) -> Option<f64> {
+        let f = self.route(a, b)?;
+        if self.own_jet { f.jet_stop_hours.or(f.stop_hours) } else { f.stop_hours }
     }
 
     /// Flight hours between every pair of cities.
@@ -373,6 +385,9 @@ impl Config {
         for f in &self.flights {
             let (a, b) = (self.city_index(&f.a)?, self.city_index(&f.b)?);
             let h = if self.own_jet { f.jet_hours.unwrap_or(f.hours) } else { f.hours };
+            if f.stop_hours.is_some_and(|s| s >= f.hours) || f.jet_stop_hours.is_some_and(|s| s >= h) {
+                return Err(format!("flight {}-{}: the stop is longer than the whole journey", f.a, f.b));
+            }
             hours[a][b] = h;
             hours[b][a] = h;
         }
@@ -743,6 +758,18 @@ mod tests {
         assert_eq!(cfg.problem().unwrap().travel[0][1], 1.5);
         assert!(cfg.trip_hours(&cfg.trips[0], 0).unwrap() < commercial);
         assert_eq!(cfg.via(1, 0), ["Singapore", "Tokyo"], "either direction");
+        // The stop defaults to the commercial one until a jet stop is given.
+        assert_eq!(cfg.stop_hours(0, 1), None);
+        cfg.flights[0].stop_hours = Some(2.0);
+        assert_eq!(cfg.stop_hours(1, 0), Some(2.0));
+        cfg.flights[0].jet_stop_hours = Some(1.0);
+        assert_eq!(cfg.stop_hours(0, 1), Some(1.0));
+        cfg.own_jet = false;
+        assert_eq!(cfg.stop_hours(0, 1), Some(2.0));
+        cfg.flights[0].stop_hours = Some(4.0);
+        assert!(err(cfg.problem()).contains("stop is longer than the whole journey"));
+        cfg.flights[0].stop_hours = Some(2.0);
+        cfg.own_jet = true;
 
         // Without jet_hours the commercial figure stands.
         cfg.flights[0].jet_hours = None;
