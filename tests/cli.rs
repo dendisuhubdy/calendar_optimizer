@@ -326,3 +326,19 @@ fn hot_season_is_reported() {
     // Home scores 2 a day but only -4 when hot, so the hot season is spent away.
     assert!(text.contains("(0 hot days spent there)"), "{text}");
 }
+
+#[test]
+fn visits_are_listed_by_year_with_gaps() {
+    let config = config_file(
+        "visits.toml",
+        &format!("{}\n[visits]\ncity = \"away\"\nname = \"Parents\"\ncount = 0\n", CONFIG.replace("end = \"2027-02-28\"", "end = \"2028-01-31\"")),
+    );
+    let out = run(&config, &["--pin", "away:2027-01-10..2027-01-14", "--pin", "away:2027-03-01..2027-03-07", "--pin", "away:2028-01-05..2028-01-09"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("Parents (Away)\n  2027  2 visits, 12 days\n"), "{text}");
+    assert!(text.contains("    Sun 10 Jan to Thu 14 Jan 2027    5 days\n"), "{text}");
+    assert!(text.contains("    Mon 01 Mar to Sun 07 Mar 2027    7 days  after 45 days away\n"), "{text}");
+    assert!(text.contains("  2028  1 visit, 5 days\n    Wed 05 Jan to Sun 09 Jan 2028    5 days  after 303 days away\n"), "{text}");
+    assert!(text.contains("  Longest time away: 303 days"), "{text}");
+}

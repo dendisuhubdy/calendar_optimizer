@@ -167,6 +167,7 @@ min = 60
 # Aug-Oct stay is one visit and a quick hop out and back does not make two.
 [visits]
 city = "canggu"
+name = "Parents"
 count = 4
 min_gap = 14
 

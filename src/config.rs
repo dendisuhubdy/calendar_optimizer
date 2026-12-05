@@ -203,6 +203,8 @@ pub struct DayBounds {
 #[serde(deny_unknown_fields)]
 pub struct Visits {
     pub city: String,
+    /// Who or what the visits are for; heads their section of the report.
+    pub name: Option<String>,
     pub count: usize,
     #[serde(default)]
     pub min_gap: usize,

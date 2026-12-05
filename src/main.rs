@@ -390,6 +390,41 @@ fn report(cfg: &Config, problem: &solver::Problem, sol: &solver::Solution) -> Re
     }
 
     // One row per month, one letter per day; pinned days are lowercase.
+    // Every stay in the visit city, year by year, with the time between them.
+    if let Some(visits) = &cfg.visits {
+        let city = cfg.city_index(&visits.city)?;
+        let mut stays: Vec<(usize, usize)> = Vec::new();
+        for d in (0..days).filter(|&d| sol.plan[d] == city) {
+            match stays.last_mut() {
+                Some(stay) if stay.1 + 1 == d => stay.1 = d,
+                _ => stays.push((d, d)),
+            }
+        }
+        let title = visits.name.as_deref().unwrap_or("Visits");
+        println!("\n{title} ({})", cfg.cities[city].name);
+        let mut last_end: Option<usize> = None;
+        for year in cfg.start.year()..=cfg.end.year() {
+            let in_year: Vec<&(usize, usize)> = stays.iter().filter(|s| cfg.date(s.0).year() == year).collect();
+            let total: usize = in_year.iter().map(|s| s.1 - s.0 + 1).sum();
+            let plural = if in_year.len() == 1 { "" } else { "s" };
+            println!("  {year}  {} visit{plural}, {total} days", in_year.len());
+            for &&(from, to) in &in_year {
+                let gap = last_end.map_or(String::new(), |end| format!("  after {} days away", from - end - 1));
+                println!(
+                    "    {} to {}  {:>3} days{gap}",
+                    cfg.date(from).format("%a %d %b"),
+                    cfg.date(to).format("%a %d %b %Y"),
+                    to - from + 1
+                );
+                last_end = Some(to);
+            }
+        }
+        let gaps = stays.windows(2).map(|w| w[1].0 - w[0].1 - 1);
+        if let Some(longest) = gaps.max() {
+            println!("  Longest time away: {longest} days");
+        }
+    }
+
     let blocks = cfg.holiday_blocks()?;
     if !blocks.is_empty() {
         println!("\nHolidays (no flights)");
