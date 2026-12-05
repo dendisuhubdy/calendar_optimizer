@@ -135,12 +135,12 @@ via = ["Singapore", "Tokyo"]
 stop_hours = 3.0
 jet_stop_hours = 1.0
 
-# Days in one city per calendar year (hard limits). A year only partly in
-# the window keeps the maximum but has no minimum.
+# Days in one city per calendar year (hard limits): at least `min`, and at
+# most `max` if you set one (SF has no cap). A year only partly in the window
+# keeps the maximum but has no minimum.
 [day_bounds]
 city = "sf"
 min = 60
-max = 90
 
 # Each calendar year is split into `count` equal periods; a trip to this city
 # must start in each one. count = 4 means a separate trip every quarter. A

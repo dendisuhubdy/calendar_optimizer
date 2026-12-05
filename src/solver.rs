@@ -17,7 +17,8 @@ pub struct Problem {
     pub pinned: Vec<Option<usize>>,
     /// City occupied the day before day 0.
     pub start_city: Option<usize>,
-    /// (city, min days, max days) within each bound period.
+    /// (city, min days, max days) within each bound period. A maximum of at
+    /// least the window length means no maximum.
     pub bounds: Option<(usize, usize, usize)>,
     /// Bound period (calendar year) of each day; the day count restarts when it changes.
     pub bound_period: Vec<usize>,
@@ -82,6 +83,8 @@ struct Dp<'a> {
     bound_city: Option<usize>,
     bound_min: usize,
     bound_max: usize,
+    /// No maximum: the count only needs tracking up to the minimum.
+    bound_open: bool,
     visit_city: Option<usize>,
     min_gap: usize,
     gap_city: Option<usize>,
@@ -92,7 +95,8 @@ struct Dp<'a> {
 impl<'a> Dp<'a> {
     fn new(p: &'a Problem) -> Self {
         let (bound_city, bound_min, bound_max) = match p.bounds {
-            Some((c, lo, hi)) => (Some(c), lo, hi.min(p.days)),
+            Some((c, lo, hi)) if hi >= p.days => (Some(c), lo, lo.min(p.days)),
+            Some((c, lo, hi)) => (Some(c), lo, hi),
             None => (None, 0, 0),
         };
         let (visit_city, min_gap) = match p.visits {
@@ -110,6 +114,7 @@ impl<'a> Dp<'a> {
             bound_city,
             bound_min,
             bound_max,
+            bound_open: p.bounds.is_some_and(|b| b.2 >= p.days),
             visit_city,
             min_gap,
             gap_city,
@@ -143,6 +148,16 @@ impl<'a> Dp<'a> {
     fn sees(&self, c: usize) -> usize {
         self.visit_city.is_none_or(|v| v == c) as usize
     }
+    /// The bounded city's day count after a day in `c`, or `None` past the maximum.
+    fn count_after(&self, s: usize, c: usize) -> Option<usize> {
+        let s2 = s + self.counted(c);
+        if self.bound_open {
+            Some(s2.min(self.bound_max))
+        } else {
+            (s2 <= self.bound_max).then_some(s2)
+        }
+    }
+
     /// Days away from the gap city after a day in `c`, given `g` before it.
     fn gap_after(&self, g: usize, c: usize) -> usize {
         match self.gap_city {
@@ -161,9 +176,9 @@ impl<'a> Dp<'a> {
                 None => (0, 0.0),
             };
             let g = self.gap_after(self.gap_start, c);
-            if self.counted(c) <= self.bound_max && g <= self.gap_max {
+            if let Some(s) = self.count_after(0, c).filter(|_| g <= self.gap_max) {
                 let seen = self.sees(c) | !p.visit_required[0] as usize;
-                cur[self.idx(c, r, self.counted(c), seen, g)] = p.pref[0][c] - cost;
+                cur[self.idx(c, r, s, seen, g)] = p.pref[0][c] - cost;
             }
         }
         cur
@@ -216,11 +231,10 @@ impl<'a> Dp<'a> {
                                     }
                                     (0, p.move_cost(d, c, c2) + if short { LAST_RESORT } else { 0.0 })
                                 };
-                                let s2 = s_in + self.counted(c2);
                                 let g2 = self.gap_after(g, c2);
-                                if s2 > self.bound_max || g2 > self.gap_max {
+                                let Some(s2) = self.count_after(s_in, c2).filter(|_| g2 <= self.gap_max) else {
                                     continue;
-                                }
+                                };
                                 // Only an arrival after a real absence counts, so neither one
                                 // long stay nor a quick hop out and back covers two periods.
                                 let arrived =
@@ -421,6 +435,26 @@ mod tests {
             p.pinned[d] = Some(1);
         }
         assert!(solve(&p).is_none(), "10 pinned days exceed the maximum of 6");
+    }
+
+    #[test]
+    fn day_bounds_without_a_maximum() {
+        // City 1 is now the better place, and needs at least 7 days per 20-day year.
+        let mut p = base(60);
+        p.pref = vec![vec![0.0, 1.0]; 60];
+        p.bounds = Some((1, 7, usize::MAX));
+        p.bound_period = (0..60).map(|d| d / 20).collect();
+        let s = solve(&p).unwrap();
+        assert_eq!(s.plan.iter().filter(|&&c| c == 1).count(), 60, "free to stay far past the minimum");
+        // Back to preferring city 0: exactly the minimum, in every year.
+        p.pref = vec![vec![1.0, 0.0]; 60];
+        let s = solve(&p).unwrap();
+        for year in 0..3 {
+            assert_eq!(s.plan[year * 20..(year + 1) * 20].iter().filter(|&&c| c == 1).count(), 7, "year {year}");
+        }
+        // A minimum longer than the year cannot be met.
+        p.bounds = Some((1, 21, usize::MAX));
+        assert!(solve(&p).is_none());
     }
 
     #[test]

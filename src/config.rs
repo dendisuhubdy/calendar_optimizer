@@ -154,7 +154,8 @@ pub struct Flight {
 pub struct DayBounds {
     pub city: String,
     pub min: usize,
-    pub max: usize,
+    /// Leave out for no maximum.
+    pub max: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -512,10 +513,10 @@ impl Config {
             trip,
             start_city: self.start_city.as_deref().map(|c| self.city_index(c)).transpose()?,
             bounds: match &self.day_bounds {
-                Some(b) if b.min > b.max => {
-                    return Err(format!("day_bounds: min {} > max {}", b.min, b.max))
+                Some(DayBounds { min, max: Some(max), .. }) if min > max => {
+                    return Err(format!("day_bounds: min {min} > max {max}"))
                 }
-                Some(b) => Some((self.city_index(&b.city)?, b.min, b.max)),
+                Some(b) => Some((self.city_index(&b.city)?, b.min, b.max.unwrap_or(usize::MAX))),
                 None => None,
             },
             max_gap: match &self.max_gap {
@@ -970,7 +971,7 @@ mod tests {
             let span = day(&format!("{year}-01-01"))..=day(&format!("{year}-12-31"));
             let plan = &sol.plan[span];
             let sf_days = plan.iter().filter(|&&c| c == sf).count();
-            assert!((60..=90).contains(&sf_days), "{year}: {sf_days} SF days");
+            assert!(sf_days >= 60, "{year}: {sf_days} SF days");
             let trips = (1..plan.len()).filter(|&d| plan[d] == canggu && plan[d - 1] != canggu).count();
             assert!(trips >= 4, "{year}: {trips} Bali trips");
             assert_ne!(*plan.last().unwrap(), sf, "{year}: New Year's Eve in SF");
@@ -994,7 +995,7 @@ mod tests {
         let sf = cfg.city_index("sf").unwrap();
         let canggu = cfg.city_index("canggu").unwrap();
         let sf_days = plan.iter().filter(|&&c| c == sf).count();
-        assert!((60..=90).contains(&sf_days), "{sf_days} SF days");
+        assert!(sf_days >= 60, "{sf_days} SF days");
         let already = p.max_gap.unwrap().2;
         assert!(longest_absence(plan, sf, already) <= 180);
         let trips = (0..plan.len()).filter(|&d| plan[d] == canggu && (d == 0 || plan[d - 1] != canggu)).count();
@@ -1042,7 +1043,25 @@ mod tests {
     #[test]
     fn shipped_config_reports_impossible_pins() {
         let mut cfg = shipped();
+        cfg.pins.push(Pin::parse("sf:2027-12-20..2027-12-31").unwrap());
+        assert!(solve(&cfg.problem().unwrap()).is_none(), "New Year's Eve may never be in SF");
+
+        // A whole quarter in SF leaves no room for that quarter's Bali trip.
+        let mut cfg = shipped();
         cfg.pins.push(Pin::parse("sf:2027-01-01..2027-06-30").unwrap());
-        assert!(solve(&cfg.problem().unwrap()).is_none(), "181 SF days exceeds the 90-day cap");
+        assert!(solve(&cfg.problem().unwrap()).is_none());
+    }
+
+    #[test]
+    fn shipped_config_has_no_cap_on_sf_days() {
+        let mut cfg = shipped();
+        assert_eq!(cfg.day_bounds.as_ref().unwrap().max, None);
+        cfg.pins.push(Pin::parse("sf:2027-02-01..2027-03-25").unwrap());
+        cfg.pins.push(Pin::parse("sf:2027-04-10..2027-06-25").unwrap());
+        let p = cfg.problem().unwrap();
+        let sol = solve(&p).expect("130 pinned SF days must be feasible");
+        assert_shipped_rules(&cfg, &p, &sol.plan);
+        let sf = cfg.city_index("sf").unwrap();
+        assert!(sol.plan.iter().filter(|&&c| c == sf).count() >= 130);
     }
 }
