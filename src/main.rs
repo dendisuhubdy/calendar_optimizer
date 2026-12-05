@@ -1,0 +1,338 @@
+mod config;
+mod countries;
+mod solver;
+mod surprise;
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use chrono::{Datelike, NaiveDate};
+use clap::Parser;
+
+use config::{Config, Holiday, Pin, Trip};
+use countries::COUNTRIES;
+
+/// Plans which city to be in each day, around fixed blocks you pin.
+#[derive(Parser)]
+struct Args {
+    /// Config file with cities, preferences and rules.
+    #[arg(short, long, default_value = "planner.toml")]
+    config: PathBuf,
+
+    /// Fix a block: `city:YYYY-MM-DD..YYYY-MM-DD` (or a single date). Repeatable.
+    #[arg(short, long, value_name = "CITY:FROM..TO")]
+    pin: Vec<String>,
+
+    /// Where you are now: "City, 5 December 2026 - 10 January 2027". The
+    /// plan keeps you there for those dates and routes onward from it. Repeatable.
+    #[arg(long, value_name = "CITY, FROM - TO")]
+    current: Vec<String>,
+
+    /// First day of the planning window (default: today).
+    #[arg(long)]
+    start: Option<NaiveDate>,
+
+    /// Last day of the planning window (default: 31 December two years on).
+    #[arg(long)]
+    end: Option<NaiveDate>,
+
+    /// Set a holiday week's date, e.g. `gf_birthday=09-24`. Repeatable.
+    #[arg(long, value_name = "ID=MM-DD")]
+    holiday: Vec<String>,
+
+    /// Fly on your own jet: use each flight's `jet_hours`.
+    #[arg(long)]
+    own_jet: bool,
+
+    /// Add this many random 10-14 day trips to countries not yet visited.
+    #[arg(long, value_name = "N")]
+    surprise: Option<usize>,
+
+    /// Seed for --surprise; reuse one to get the same trips again.
+    #[arg(long, requires = "surprise")]
+    seed: Option<u64>,
+
+    /// Append the drawn trips to the config file so they stay in the plan.
+    #[arg(long, requires = "surprise")]
+    save: bool,
+}
+
+fn main() -> ExitCode {
+    match run(Args::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+const INFEASIBLE: &str = "no feasible plan: the pins, trips, holidays or occasions conflict with \
+                          day_bounds, visits or max_gap. Loosen a rule or move a pin.";
+/// Redraws attempted when random trips make the rules impossible.
+const ATTEMPTS: u64 = 5;
+
+fn run(args: Args) -> Result<(), String> {
+    let text = std::fs::read_to_string(&args.config)
+        .map_err(|e| format!("reading {}: {e}", args.config.display()))?;
+    let mut cfg: Config =
+        toml::from_str(&text).map_err(|e| format!("{}: {e}", args.config.display()))?;
+    if let Some(start) = args.start {
+        cfg.start = start;
+    }
+    if let Some(end) = args.end {
+        cfg.end = end;
+    }
+    cfg.resolve_end();
+    for pin in &args.pin {
+        cfg.pins.push(Pin::parse(pin)?);
+    }
+    for current in &args.current {
+        let pin = Pin::parse_current(current)?;
+        // Being somewhere on the first day means the plan starts from there.
+        if pin.from <= cfg.start && cfg.start <= pin.to {
+            cfg.start_city = Some(pin.city.clone());
+        }
+        cfg.pins.push(pin);
+    }
+    cfg.own_jet |= args.own_jet;
+    for holiday in &args.holiday {
+        let (id, date) = Holiday::parse(holiday)?;
+        cfg.set_holiday(&id, &date);
+    }
+    surprise::visited(&cfg)?;
+
+    let Some(n) = args.surprise else {
+        let problem = cfg.problem()?;
+        let solution = solver::solve(&problem).ok_or(INFEASIBLE)?;
+        return report(&cfg, &problem, &solution);
+    };
+
+    let seed = args.seed.unwrap_or_else(|| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        now.map_or(1, |d| d.as_nanos() as u64 % 1_000_000)
+    });
+    let saved = cfg.trips.len();
+    // Random dates can clash with the rules (say, too little time left for SF),
+    // so redraw a few times before giving up. A fixed seed is tried only once.
+    let attempts = if args.seed.is_some() { 1 } else { ATTEMPTS };
+    for attempt in 0..attempts {
+        let seed = seed + attempt;
+        cfg.trips.truncate(saved);
+        let drawn = surprise::draw(&cfg, n, &mut surprise::Rng::new(seed))?;
+        cfg.trips.extend(drawn.iter().cloned());
+        let problem = cfg.problem()?;
+        let Some(solution) = solver::solve(&problem) else { continue };
+        println!("Surprise trips (seed {seed})");
+        for t in &drawn {
+            let c = countries::find(&t.country).expect("drawn from the table");
+            println!("  {} to {}  {}, {}", t.from.format("%d %b"), t.to.format("%d %b %Y"), c.city, c.name);
+        }
+        println!();
+        report(&cfg, &problem, &solution)?;
+        if args.save {
+            save_trips(&args.config, &drawn)?;
+            println!("\nSaved {} trips to {}", drawn.len(), args.config.display());
+        } else {
+            println!("\nNot saved. Rerun with --seed {seed} --save to keep these trips.");
+        }
+        return Ok(());
+    }
+    Err(format!("{INFEASIBLE} (tried {attempts} random draws)"))
+}
+
+fn save_trips(path: &PathBuf, trips: &[Trip]) -> Result<(), String> {
+    let mut text = String::new();
+    for t in trips {
+        text += &format!("\n[[trips]]\ncountry = \"{}\"\nfrom = \"{}\"\nto = \"{}\"\n", t.country, t.from, t.to);
+    }
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .map_err(|e| format!("saving to {}: {e}", path.display()))
+}
+
+fn report(cfg: &Config, problem: &solver::Problem, sol: &solver::Solution) -> Result<(), String> {
+    let hours = cfg.hours()?;
+    let trip_node = cfg.trip_node();
+    let days = sol.plan.len();
+    let fmt = |d: NaiveDate| d.format("%a %d %b %Y").to_string();
+    let trip_on = |day: usize| cfg.trip_on(cfg.date(day)).expect("trip node only on trip days");
+
+    let mode = if cfg.own_jet { "own jet" } else { "commercial flights" };
+    println!("Plan {} to {} ({days} days), {mode}, score {:.1}\n", cfg.start, cfg.end, sol.score);
+    println!("{:<26} {:<16} {:<16} {:>4}  Notes", "City", "From", "To", "Days");
+
+    let mut flights = 0;
+    let mut flight_hours = 0.0;
+    let mut prev = problem.start_city;
+    let mut from = 0;
+    while from < days {
+        let city = sol.plan[from];
+        let to = (from..days).take_while(|&d| sol.plan[d] == city).last().unwrap();
+        // Short place name for flight rows: the city, without the country.
+        let place = |node: usize, day: usize| {
+            if node == trip_node {
+                countries::find(&trip_on(day).country).expect("validated").city
+            } else {
+                cfg.cities[node].name.as_str()
+            }
+        };
+        if let Some(p) = prev.filter(|&p| p != city) {
+            let (leg, via) = if p == trip_node {
+                (cfg.trip_hours(trip_on(from - 1), city)?, &[][..])
+            } else if city == trip_node {
+                (cfg.trip_hours(trip_on(from), p)?, &[][..])
+            } else {
+                (hours[p][city], cfg.via(p, city))
+            };
+            flights += 1;
+            flight_hours += leg;
+            let via = if via.is_empty() { String::new() } else { format!(" via {}", via.join(" or ")) };
+            let estimate = if p == trip_node || city == trip_node { "~" } else { "" };
+            println!(
+                "    {}  {} -> {}{via}, {estimate}{leg:.1}h",
+                cfg.date(from).format("%d %b"),
+                place(p, from.saturating_sub(1)),
+                place(city, from)
+            );
+        }
+        let mut notes: Vec<String> = Vec::new();
+        let name = if city == trip_node {
+            let c = countries::find(&trip_on(from).country).expect("validated");
+            notes.push("trip".into());
+            format!("{}, {}", c.city, c.name)
+        } else {
+            for pin in &cfg.pins {
+                let overlaps = pin.from <= cfg.date(to) && pin.to >= cfg.date(from);
+                if overlaps && cfg.city_index(&pin.city)? == city {
+                    let label = pin.note.as_deref().unwrap_or("pinned");
+                    notes.push(format!("{label} {}..{}", pin.from.format("%d %b"), pin.to.format("%d %b")));
+                }
+            }
+            cfg.cities[city].name.clone()
+        };
+        println!(
+            "{:<26} {:<16} {:<16} {:>4}  {}",
+            name,
+            fmt(cfg.date(from)),
+            fmt(cfg.date(to)),
+            to - from + 1,
+            notes.join(", ")
+        );
+        prev = Some(city);
+        from = to + 1;
+    }
+
+    println!("\nTotals");
+    let count = |i: usize| sol.plan.iter().filter(|&&c| c == i).count();
+    let line = |name: &str, n: usize| {
+        if n > 0 {
+            println!("  {:<15} {:>4} days  {:>3.0}%", name, n, 100.0 * n as f64 / days as f64);
+        }
+    };
+    for (i, city) in cfg.cities.iter().enumerate() {
+        line(&city.name, count(i));
+    }
+    line("Trips", count(trip_node));
+    println!("  {flights} flights, {flight_hours:.0} hours in transit");
+
+    if cfg.start.year() != cfg.end.year() {
+        println!("\nDays by year");
+        for year in cfg.start.year()..=cfg.end.year() {
+            let in_year = |i: usize| (0..days).filter(|&d| sol.plan[d] == i && cfg.date(d).year() == year).count();
+            let mut parts: Vec<String> = cfg
+                .cities
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| in_year(i) > 0)
+                .map(|(i, c)| format!("{} {}", c.name, in_year(i)))
+                .collect();
+            if in_year(trip_node) > 0 {
+                parts.push(format!("Trips {}", in_year(trip_node)));
+            }
+            println!("  {year}  {}", parts.join(", "));
+        }
+    }
+
+    // One row per month, one letter per day; pinned days are lowercase.
+    let blocks = cfg.holiday_blocks()?;
+    if !blocks.is_empty() {
+        println!("\nHolidays (no flights)");
+        for (i, from, to) in blocks {
+            let place = if sol.plan[from] == trip_node {
+                countries::find(&trip_on(from).country).expect("validated").city
+            } else {
+                cfg.cities[sol.plan[from]].name.as_str()
+            };
+            let (a, b) = (cfg.date(from).format("%d %b"), cfg.date(to).format("%d %b %Y"));
+            println!("  {:<24} {a} to {b}  in {place}", cfg.holidays[i].name);
+        }
+    }
+
+    let occasions = cfg.occasion_days()?;
+    if !occasions.is_empty() {
+        println!("\nOccasions");
+    }
+    for (i, day) in occasions {
+        let place = if sol.plan[day] == trip_node {
+            countries::find(&trip_on(day).country).expect("validated").city
+        } else {
+            cfg.cities[sol.plan[day]].name.as_str()
+        };
+        println!("  {:<24} {}  in {place}", cfg.occasions[i].name, cfg.date(day).format("%d %b %Y"));
+    }
+
+    let letters = letters(cfg);
+    println!();
+    let mut d = 0;
+    while d < days {
+        let first = cfg.date(d);
+        print!("{} ", first.format("%b %y"));
+        print!("{}", " ".repeat(first.day0() as usize));
+        while d < days && cfg.date(d).month() == first.month() {
+            let ch = if sol.plan[d] == trip_node { '*' } else { letters[sol.plan[d]] };
+            print!("{}", if problem.pinned[d].is_some() { ch.to_ascii_lowercase() } else { ch });
+            d += 1;
+        }
+        println!();
+    }
+    let mut legend: Vec<String> =
+        cfg.cities.iter().zip(&letters).map(|(c, l)| format!("{l} {}", c.name)).collect();
+    if !cfg.trips.is_empty() {
+        legend.push("* Trip".into());
+    }
+    println!("\n{}  (lowercase = pinned)", legend.join("   "));
+
+    if !cfg.trips.is_empty() {
+        let seen = surprise::visited(cfg)?.len();
+        let left = COUNTRIES.len() - seen;
+        let in_window = cfg.trips.iter().filter(|t| cfg.day_range(t.from, t.to).is_some()).count();
+        print!("\nCountries: {seen} of {} covered, {left} to go.", COUNTRIES.len());
+        if in_window > 0 {
+            let years = left as f64 * days as f64 / 365.0 / in_window as f64;
+            print!(" At {in_window} new countries per {days} days that is {years:.0} more years.");
+        }
+        println!();
+    }
+    Ok(())
+}
+
+/// A distinct uppercase letter per city, taken from its name where possible.
+fn letters(cfg: &Config) -> Vec<char> {
+    let mut used: Vec<char> = Vec::new();
+    for city in &cfg.cities {
+        let ch = city
+            .name
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic())
+            .map(|c| c.to_ascii_uppercase())
+            .chain('A'..='Z')
+            .find(|c| !used.contains(c))
+            .unwrap_or('?');
+        used.push(ch);
+    }
+    used
+}

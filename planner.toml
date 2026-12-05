@@ -1,0 +1,170 @@
+# Calendar optimizer config. Dates are inclusive and must be quoted.
+
+# The plan runs from today to 31 December two years on. To fix the window,
+# set these (or pass --start / --end):
+# start = "2027-01-01"
+# end = "2028-12-31"
+
+# Where you are the day before `start` (optional). Leaving it costs a flight.
+# `--current "Dubai, 5 December 2026 - 10 January 2027"` overrides this and
+# keeps you there for those dates.
+start_city = "dubai"
+
+# Countries you have both already been to. Surprise trips (`--surprise N`)
+# never pick these, nor any country in a saved [[trips]] entry below.
+visited = ["Indonesia", "United Arab Emirates", "United States"]
+
+# Score lost per flight hour. Higher = fewer, shorter trips.
+hour_penalty = 0.6
+
+# true = fly on your own jet (uses jet_hours below). Also `--own-jet`.
+own_jet = false
+
+# Holiday weeks: 7 days centred on the date, every year. No flights happen
+# inside one and surprise trips keep clear of it. `date` is MM-DD; override
+# from the command line with `--holiday gf_birthday=MM-DD`.
+[[holidays]]
+id = "gf_birthday"
+name = "Girlfriend's birthday"
+date = "09-24"
+
+[[holidays]]
+id = "oct31"
+name = "31 October"
+date = "10-31"
+
+# Dates with places to aim for and places to rule out, every year.
+#   prefer = cities that earn `bonus` points that day (a preference)
+#   never  = cities forbidden that day (a hard rule)
+# New York is not a base here; for a New Year in NYC add a [[trips]] entry
+# with country = "United States", which is planned as New York.
+[[occasions]]
+name = "New Year's Eve"
+date = "12-31"
+prefer = ["canggu", "dubai"]
+never = ["sf"]
+bonus = 10.0
+
+# monthly = how much you want to be there, per day, Jan..Dec.
+# lat/lon are used only to estimate flights to surprise-trip destinations.
+# min_stay = shortest stay in days. Pinned blocks may be shorter, and a stay is
+# cut short to reach a pin only when no plan works otherwise.
+
+[[cities]]
+id = "dubai"
+name = "Dubai"
+min_stay = 5
+lat = 25.2
+lon = 55.3
+#          Jan  Feb  Mar  Apr  May  Jun   Jul   Aug   Sep  Oct  Nov  Dec
+monthly = [3.0, 3.0, -1.0, -2.0, -3.0, -3.0, -4.0, -4.0, -2.0, 1.0, 3.0, 3.0]
+
+[[cities]]
+id = "abudhabi"
+name = "Abu Dhabi"
+min_stay = 1
+lat = 24.5
+lon = 54.4
+# Always slightly below Dubai, so it only appears when you pin it.
+monthly = [2.0, 2.0, -2.0, -3.0, -4.0, -4.0, -5.0, -5.0, -3.0, 0.0, 2.0, 2.0]
+
+[[cities]]
+id = "canggu"
+name = "Canggu"
+min_stay = 7
+lat = -8.65
+lon = 115.13
+monthly = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 3.0, 3.0, 0.0, 0.0]
+
+[[cities]]
+id = "sf"
+name = "San Francisco"
+min_stay = 14
+lat = 37.6
+lon = -122.4
+monthly = [-1.0, -1.0, 3.0, 3.0, 3.0, 3.0, 3.0, -1.0, -1.0, -1.0, -1.0, -1.0]
+
+# Flights, symmetric; every pair of cities needs one.
+#   hours     = commercial door-to-door hours, including the layover
+#   jet_hours = the same route on your own jet, including a fuel stop
+#   via       = where the route connects (several = alternatives)
+# These are estimates; replace them with real itineraries.
+[[flights]]
+a = "dubai"
+b = "abudhabi"
+hours = 1.5
+
+[[flights]]
+a = "dubai"
+b = "canggu"
+hours = 9.0
+jet_hours = 8.5
+
+[[flights]]
+a = "abudhabi"
+b = "canggu"
+hours = 9.5
+jet_hours = 9.0
+
+[[flights]]
+a = "dubai"
+b = "sf"
+hours = 23.5
+jet_hours = 18.0
+via = ["New York"]
+
+[[flights]]
+a = "abudhabi"
+b = "sf"
+hours = 24.0
+jet_hours = 18.5
+via = ["New York"]
+
+[[flights]]
+a = "canggu"
+b = "sf"
+hours = 22.0
+jet_hours = 16.5
+via = ["Singapore", "Tokyo"]
+
+# Days in one city per calendar year (hard limits). A year only partly in
+# the window keeps the maximum but has no minimum.
+[day_bounds]
+city = "sf"
+min = 60
+max = 90
+
+# Each calendar year is split into `count` equal periods; a trip to this city
+# must start in each one. count = 4 means a separate trip every quarter. A
+# period only partly in the window needs no trip.
+# A return only counts after `min_gap` days in one other city, so the long
+# Aug-Oct stay is one visit and a quick hop out and back does not make two.
+[visits]
+city = "canggu"
+count = 4
+min_gap = 14
+
+# Never more than `days` consecutive days away from this city (hard limit).
+# Set last_visit to the last day you were there before `start`; without it the
+# clock starts at `start`.
+[max_gap]
+city = "sf"
+days = 180
+# last_visit = "2026-07-31"
+
+# Fixed blocks the optimizer must plan around. Also available as
+# `--pin city:FROM..TO` on the command line.
+#
+# [[pins]]
+# city = "sf"
+# from = "2027-01-11"
+# to = "2027-01-22"
+# note = "offsite"
+
+# Trips abroad, planned around like pins. `--surprise N --save` appends here.
+# Past trips can stay as the record of countries covered.
+#
+# [[trips]]
+# country = "Japan"
+# from = "2027-03-05"
+# to = "2027-03-16"
