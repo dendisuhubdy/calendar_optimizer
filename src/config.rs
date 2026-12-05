@@ -1,5 +1,7 @@
 use chrono::{Datelike, NaiveDate};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+use crate::state::{self, Stay};
 
 use crate::countries;
 use crate::solver::Problem;
@@ -16,6 +18,15 @@ pub struct Config {
     pub end: NaiveDate,
     pub start_city: Option<String>,
     pub hour_penalty: f64,
+    /// Score per day for staying where the previous calendar had you, so a
+    /// rerun changes only what it has to. 0 ignores the previous calendar.
+    #[serde(default = "default_keep")]
+    pub keep_previous: f64,
+    /// The calendar from the last run, loaded from the state file.
+    #[serde(skip)]
+    pub previous: Vec<Stay>,
+    /// Days hotter than a threshold lose score in cities with temperature data.
+    pub heat: Option<Heat>,
     /// Fly private: uses each flight's `jet_hours` where given.
     #[serde(default)]
     pub own_jet: bool,
@@ -102,6 +113,34 @@ pub struct Trip {
     pub to: NaiveDate,
 }
 
+fn default_keep() -> f64 {
+    0.5
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Heat {
+    /// Expected daily high, in Celsius, above which a day counts as hot.
+    pub above: f64,
+    /// Score a hot day loses.
+    pub penalty: f64,
+}
+
+/// Expected high on a date, interpolated between mid-month averages.
+pub fn daily_high(monthly: &[f64; 12], date: NaiveDate) -> f64 {
+    let next_month = if date.month() == 12 {
+        NaiveDate::from_ymd_opt(date.year() + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(date.year(), date.month() + 1, 1)
+    };
+    let month_days = (next_month.unwrap() - date.with_day(1).unwrap()).num_days() as f64;
+    // Position in months, with each month's average sitting at its middle.
+    let x = date.month0() as f64 + (date.day0() as f64 + 0.5) / month_days - 0.5;
+    let (i, f) = (x.floor(), x - x.floor());
+    let at = |m: f64| monthly[m.rem_euclid(12.0) as usize];
+    at(i) * (1.0 - f) + at(i + 1.0) * f
+}
+
 fn today() -> NaiveDate {
     chrono::Local::now().date_naive()
 }
@@ -129,6 +168,8 @@ pub struct City {
     /// Needed only to estimate flights to trip destinations.
     pub lat: Option<f64>,
     pub lon: Option<f64>,
+    /// Average daily high for each month, in Celsius; used by `[heat]`.
+    pub high_c: Option<[f64; 12]>,
 }
 
 #[derive(Deserialize)]
@@ -177,12 +218,13 @@ pub struct MaxGap {
     pub last_visit: Option<NaiveDate>,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Pin {
     pub city: String,
     pub from: NaiveDate,
     pub to: NaiveDate,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 
@@ -276,6 +318,32 @@ impl Config {
         }
         blocks.sort_by_key(|b| b.1);
         Ok(blocks)
+    }
+
+    /// Whether a city's expected high on `day` is above the heat threshold.
+    pub fn is_hot(&self, city: usize, day: usize) -> bool {
+        match (&self.heat, &self.cities[city].high_c) {
+            (Some(heat), Some(high)) => daily_high(high, self.date(day)) > heat.above,
+            _ => false,
+        }
+    }
+
+    /// A city's hot spells inside the window, as (first day, last day).
+    pub fn hot_spells(&self, city: usize) -> Vec<(usize, usize)> {
+        let mut spells: Vec<(usize, usize)> = Vec::new();
+        for day in (0..self.num_days()).filter(|&d| self.is_hot(city, d)) {
+            match spells.last_mut() {
+                Some(spell) if spell.1 + 1 == day => spell.1 = day,
+                _ => spells.push((day, day)),
+            }
+        }
+        spells
+    }
+
+    /// The city the previous calendar had on `day`, if it is still a known city.
+    pub fn previous_city(&self, day: usize) -> Option<usize> {
+        let id = state::city_on(&self.previous, self.date(day))?;
+        self.cities.iter().position(|c| c.id.eq_ignore_ascii_case(id))
     }
 
     /// Every occasion inside the window: (occasion index, day).
@@ -453,6 +521,16 @@ impl Config {
             .iter()
             .map(|row| row.iter().map(|h| h * self.hour_penalty).collect())
             .collect();
+        for (day, row) in pref.iter_mut().enumerate() {
+            for (city, value) in row.iter_mut().enumerate() {
+                if self.is_hot(city, day) {
+                    *value -= self.heat.as_ref().map_or(0.0, |h| h.penalty);
+                }
+            }
+            if let Some(city) = self.previous_city(day) {
+                row[city] += self.keep_previous;
+            }
+        }
         for (i, day) in self.occasion_days()? {
             let o = &self.occasions[i];
             for city in &o.prefer {
@@ -702,6 +780,75 @@ mod tests {
         assert_eq!(gap("2026-12-31"), Some((1, 10, 0)), "there the day before start");
         assert_eq!(gap("2026-12-25"), Some((1, 10, 6)));
         assert_eq!(small("[max_gap]\ncity = \"away\"\ndays = 10").problem().unwrap().max_gap, Some((1, 10, 0)));
+    }
+
+    #[test]
+    fn daily_high_interpolates_between_mid_months() {
+        let high = [24.0, 25.0, 28.0, 32.5, 36.5, 39.5, 41.0, 41.0, 39.0, 35.0, 30.5, 26.0];
+        // Mid-month is the monthly average itself.
+        assert!((daily_high(&high, date("2027-01-16")) - 24.0).abs() < 0.05);
+        assert!((daily_high(&high, date("2027-04-15")) - 32.5).abs() < 0.1);
+        // Month boundaries sit halfway, including across New Year.
+        assert!((daily_high(&high, date("2027-05-01")) - 34.5).abs() < 0.2);
+        assert!((daily_high(&high, date("2027-01-01")) - 25.0).abs() < 0.2);
+        assert!((daily_high(&high, date("2026-12-31")) - 25.0).abs() < 0.2);
+        // Always within the range of the data, and smooth day to day.
+        let mut prev = daily_high(&high, date("2027-01-01"));
+        for d in 1..730 {
+            let t = daily_high(&high, date("2027-01-01") + chrono::Duration::days(d));
+            assert!((24.0..=41.0).contains(&t) && (t - prev).abs() < 0.2, "day {d}: {t}");
+            prev = t;
+        }
+    }
+
+    #[test]
+    fn hot_days_lose_score_only_where_there_is_data() {
+        let mut cfg = small("[heat]\nabove = 35.0\npenalty = 6.0");
+        (cfg.start, cfg.end) = (date("2027-01-01"), date("2027-12-31"));
+        cfg.cities[0].high_c = Some([24.0, 25.0, 28.0, 32.5, 36.5, 39.5, 41.0, 41.0, 39.0, 35.0, 30.5, 26.0]);
+        let spells = cfg.hot_spells(0);
+        assert_eq!(spells.len(), 1);
+        let (from, to) = (cfg.date(spells[0].0), cfg.date(spells[0].1));
+        assert!((date("2027-05-01")..=date("2027-05-07")).contains(&from), "{from}");
+        assert!((date("2027-10-12")..=date("2027-10-18")).contains(&to), "{to}");
+        assert!(cfg.hot_spells(1).is_empty(), "no temperature data, never hot");
+
+        let p = cfg.problem().unwrap();
+        let day = |d: &str| (date(d) - cfg.start).num_days() as usize;
+        assert_eq!(p.pref[day("2027-04-10")][0], 4.0, "April's score, untouched");
+        assert_eq!(p.pref[day("2027-07-10")][0], 7.0 - 6.0, "July's score less the heat penalty");
+        assert_eq!(p.pref[day("2027-07-10")][1], 0.0);
+
+        // No [heat] table, no effect.
+        cfg.heat = None;
+        assert!(cfg.hot_spells(0).is_empty());
+    }
+
+    #[test]
+    fn previous_calendar_is_a_tiebreak_not_a_rule() {
+        // Home always scores 1 and Away 0. Remembering a week in Away is worth
+        // 0.5 a day, not enough to go there, so nothing changes...
+        let mut cfg = small("");
+        cfg.start_city = Some("home".into());
+        cfg.previous = vec![Stay { city: "away".into(), from: date("2027-01-10"), to: date("2027-01-16") }];
+        assert_eq!(cfg.previous_city(9), Some(1));
+        assert_eq!(cfg.previous_city(8), None);
+        let p = cfg.problem().unwrap();
+        assert_eq!(p.pref[9], vec![1.0, 0.5]);
+        assert!(solve(&p).unwrap().plan.iter().all(|&c| c == 0));
+
+        // ...but when two plans are otherwise equal, the remembered one wins.
+        cfg.cities[1].monthly = [1.0; 12];
+        cfg.flights[0].hours = 0.0;
+        let plan = solve(&cfg.problem().unwrap()).unwrap().plan;
+        assert!(plan[9..=15].iter().all(|&c| c == 1), "{plan:?}");
+
+        // Unknown cities and trips in the old calendar are ignored, as is everything at 0.
+        cfg.previous[0].city = "trip:Japan".into();
+        assert_eq!(cfg.previous_city(9), None);
+        cfg.previous[0].city = "away".into();
+        cfg.keep_previous = 0.0;
+        assert_eq!(cfg.problem().unwrap().pref[9], vec![1.0, 1.0]);
     }
 
     const NYE: &str = "[[occasions]]\nname = \"NYE\"\ndate = \"01-20\"\n";

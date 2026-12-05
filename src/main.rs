@@ -1,6 +1,7 @@
 mod config;
 mod countries;
 mod solver;
+mod state;
 mod surprise;
 
 use std::io::Write;
@@ -60,6 +61,18 @@ struct Args {
     /// Append the drawn trips to the config file so they stay in the plan.
     #[arg(long, requires = "surprise")]
     save: bool,
+
+    /// Where the calendar is remembered between runs (default: beside the program).
+    #[arg(long, value_name = "FILE")]
+    state: Option<PathBuf>,
+
+    /// Ignore the remembered calendar and blocks, then remember this run instead.
+    #[arg(long)]
+    forget: bool,
+
+    /// Neither load nor save the remembered calendar.
+    #[arg(long, conflicts_with_all = ["state", "forget"])]
+    no_state: bool,
 }
 
 fn main() -> ExitCode {
@@ -89,17 +102,66 @@ fn run(args: Args) -> Result<(), String> {
         cfg.end = end;
     }
     cfg.resolve_end();
+
+    // Blocks from this command line, then those remembered from earlier runs.
+    let mut blocks: Vec<Pin> = Vec::new();
     for pin in &args.pin {
-        cfg.pins.push(Pin::parse(pin)?);
+        blocks.push(Pin::parse(pin)?);
     }
     for current in &args.current {
-        let pin = Pin::parse_current(current)?;
+        blocks.push(Pin::parse_current(current)?);
+    }
+    let state_path = match (&args.state, args.no_state) {
+        (_, true) => None,
+        (Some(path), _) => Some(path.clone()),
+        (None, _) => Some(state::default_path()?),
+    };
+    let memory = match &state_path {
+        Some(path) if !args.forget => state::load(path)?,
+        _ => None,
+    };
+    if let Some(memory) = memory {
+        let when = memory.saved.map_or(String::new(), |d| format!(" on {d}"));
+        println!("Previous calendar loaded from {} (saved{when})", state_path.as_ref().unwrap().display());
+        // A remembered block survives unless it is over or a new block overlaps it.
+        let given = blocks.len();
+        for pin in memory.pins {
+            let replaced = blocks[..given].iter().any(|new| new.from <= pin.to && pin.from <= new.to);
+            if pin.to >= cfg.start && !replaced {
+                let note = pin.note.as_deref().map_or(String::new(), |n| format!(" ({n})"));
+                println!("  remembered: {} {} to {}{note}", pin.city, pin.from, pin.to);
+                blocks.push(pin);
+            }
+        }
+        println!();
+        // Yesterday's place in the old calendar is where this plan starts from.
+        if let Some(city) = cfg.start.pred_opt().and_then(|d| state::city_on(&memory.stays, d)) {
+            if cfg.city_index(city).is_ok() {
+                cfg.start_city = Some(city.to_string());
+            }
+        }
+        cfg.previous = memory.stays;
+    }
+    for pin in &blocks {
         // Being somewhere on the first day means the plan starts from there.
-        if pin.from <= cfg.start && cfg.start <= pin.to {
+        if pin.note.as_deref() == Some("current") && pin.from <= cfg.start && cfg.start <= pin.to {
             cfg.start_city = Some(pin.city.clone());
         }
-        cfg.pins.push(pin);
     }
+    cfg.pins.extend(blocks.iter().cloned());
+    let remember = |cfg: &Config, sol: &solver::Solution| -> Result<(), String> {
+        changes(cfg, sol);
+        let Some(path) = &state_path else { return Ok(()) };
+        let labels: Vec<String> = (0..sol.plan.len()).map(|d| label(cfg, sol, d)).collect();
+        let state = state::State {
+            saved: Some(chrono::Local::now().date_naive()),
+            pins: blocks.clone(),
+            stays: state::stays(cfg.start, &labels),
+        };
+        state::save(path, &state)?;
+        println!("\nCalendar saved to {}", path.display());
+        Ok(())
+    };
     cfg.own_jet |= args.own_jet;
     for holiday in &args.holiday {
         let (id, date) = Holiday::parse(holiday)?;
@@ -110,7 +172,8 @@ fn run(args: Args) -> Result<(), String> {
     let Some(n) = args.surprise else {
         let problem = cfg.problem()?;
         let solution = solver::solve(&problem).ok_or(INFEASIBLE)?;
-        return report(&cfg, &problem, &solution);
+        report(&cfg, &problem, &solution)?;
+        return remember(&cfg, &solution);
     };
 
     let seed = args.seed.unwrap_or_else(|| {
@@ -149,11 +212,54 @@ fn run(args: Args) -> Result<(), String> {
             save_trips(&args.config, &drawn)?;
             println!("\nSaved {} trips to {}", drawn.len(), args.config.display());
         } else {
-            println!("\nNot saved. Rerun with --seed {seed} --save to keep these trips.");
+            println!("\nTrips not saved. Rerun with --seed {seed} --save to keep these trips.");
         }
-        return Ok(());
+        return remember(&cfg, &solution);
     }
     Err(format!("{INFEASIBLE} (tried {attempts} random draws)"))
+}
+
+/// How a day is recorded in the remembered calendar: a city id or `trip:Country`.
+fn label(cfg: &Config, sol: &solver::Solution, day: usize) -> String {
+    match cfg.cities.get(sol.plan[day]) {
+        Some(city) => city.id.clone(),
+        None => format!("trip:{}", cfg.trip_on(cfg.date(day)).map_or("", |t| t.country.as_str())),
+    }
+}
+
+/// Lists where the new plan differs from the remembered calendar.
+fn changes(cfg: &Config, sol: &solver::Solution) {
+    if cfg.previous.is_empty() {
+        return;
+    }
+    // Readable name for a stored label.
+    let name = |label: &str| match cfg.cities.iter().find(|c| c.id == label) {
+        Some(city) => city.name.clone(),
+        None => label.strip_prefix("trip:").map_or(label.to_string(), |c| format!("trip to {c}")),
+    };
+    // (first day, last day, old label, new label) for each changed run of days.
+    let mut runs: Vec<(usize, usize, String, String)> = Vec::new();
+    for day in 0..sol.plan.len() {
+        let Some(old) = state::city_on(&cfg.previous, cfg.date(day)) else { continue };
+        let new = label(cfg, sol, day);
+        if old == new {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(run) if run.1 + 1 == day && run.2 == old && run.3 == new => run.1 = day,
+            _ => runs.push((day, day, old.to_string(), new)),
+        }
+    }
+    if runs.is_empty() {
+        println!("\nNo changes from the previous calendar.");
+        return;
+    }
+    let days: usize = runs.iter().map(|r| r.1 - r.0 + 1).sum();
+    println!("\nChanges from the previous calendar ({days} days)");
+    for (from, to, old, new) in runs {
+        let (a, b) = (cfg.date(from).format("%d %b %Y"), cfg.date(to).format("%d %b %Y"));
+        println!("  {a} to {b}  {} -> {}", name(&old), name(&new));
+    }
 }
 
 fn save_trips(path: &PathBuf, trips: &[Trip]) -> Result<(), String> {
@@ -176,7 +282,10 @@ fn report(cfg: &Config, problem: &solver::Problem, sol: &solver::Solution) -> Re
     let trip_on = |day: usize| cfg.trip_on(cfg.date(day)).expect("trip node only on trip days");
 
     let mode = if cfg.own_jet { "own jet" } else { "commercial flights" };
-    println!("Plan {} to {} ({days} days), {mode}, score {:.1}\n", cfg.start, cfg.end, sol.score);
+    // The score shown leaves out the tiebreak points for matching the previous calendar.
+    let kept = (0..days).filter(|&d| cfg.previous_city(d) == Some(sol.plan[d])).count();
+    let score = sol.score - cfg.keep_previous * kept as f64;
+    println!("Plan {} to {} ({days} days), {mode}, score {score:.1}\n", cfg.start, cfg.end);
     println!("{:<26} {:<16} {:<16} {:>4}  Notes", "City", "From", "To", "Days");
 
     let mut flights = 0;
@@ -292,6 +401,22 @@ fn report(cfg: &Config, problem: &solver::Problem, sol: &solver::Solution) -> Re
             };
             let (a, b) = (cfg.date(from).format("%d %b"), cfg.date(to).format("%d %b %Y"));
             println!("  {:<24} {a} to {b}  in {place}", cfg.holidays[i].name);
+        }
+    }
+
+    if let Some(heat) = &cfg.heat {
+        let hot: Vec<(usize, Vec<(usize, usize)>)> =
+            (0..cfg.cities.len()).map(|c| (c, cfg.hot_spells(c))).filter(|(_, s)| !s.is_empty()).collect();
+        if !hot.is_empty() {
+            println!("\nHot season (expected high above {}C)", heat.above);
+        }
+        for (city, spells) in hot {
+            let spells: Vec<String> = spells
+                .iter()
+                .map(|&(a, b)| format!("{} to {}", cfg.date(a).format("%d %b %Y"), cfg.date(b).format("%d %b %Y")))
+                .collect();
+            let there = (0..days).filter(|&d| sol.plan[d] == city && cfg.is_hot(city, d)).count();
+            println!("  {:<12} {}  ({there} hot days spent there)", cfg.cities[city].name, spells.join(", "));
         }
     }
 

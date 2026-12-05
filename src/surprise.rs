@@ -292,15 +292,15 @@ mod tests {
 
     #[test]
     fn place_takes_the_least_valuable_days() {
-        // Everyone in Dubai all year: its worst days are July and August (-4 a day).
+        // Everyone in Dubai all year: its worst days are the hot season.
         let c = cfg();
         let p = c.problem().unwrap();
         let dubai = c.city_index("dubai").unwrap();
         let picks = [Pick { country: "Japan", len: 12 }];
         let trips = place(&c, &p, &vec![dubai; p.days], &picks).unwrap();
         check_trips(&c, &trips, "one trip");
-        let month = |d: chrono::NaiveDate| chrono::Datelike::month(&d);
-        assert!((7..=8).contains(&month(trips[0].from)) && (7..=8).contains(&month(trips[0].to)), "{:?}", trips[0]);
+        let (from, to) = c.day_range(trips[0].from, trips[0].to).unwrap();
+        assert!((from..=to).all(|d| c.is_hot(dubai, d)), "{:?}", trips[0]);
 
         // Many trips still respect pins, holidays and spacing.
         let mut c = cfg();

@@ -17,6 +17,12 @@ visited = ["Indonesia", "United Arab Emirates", "United States"]
 # Score lost per flight hour. Higher = fewer, shorter trips.
 hour_penalty = 0.6
 
+# Each run remembers its calendar in calendar_state.toml beside the program.
+# The next run earns this many points a day for keeping to it, so a rerun
+# changes only what it has to. 0 ignores the previous calendar; `--forget`
+# does so for one run.
+keep_previous = 0.5
+
 # true = fly on your own jet (uses jet_hours below). Also `--own-jet`.
 own_jet = false
 
@@ -45,7 +51,15 @@ prefer = ["canggu", "dubai"]
 never = ["sf"]
 bonus = 10.0
 
-# monthly = how much you want to be there, per day, Jan..Dec.
+# Heat: a day whose expected high is above `above` (Celsius) loses `penalty`
+# points in any city that has `high_c` data. Daily highs are interpolated from
+# the monthly averages, so the hot season starts and ends on specific dates.
+[heat]
+above = 35.0
+penalty = 6.0
+
+# monthly = how much you want to be there apart from heat, per day, Jan..Dec.
+# high_c = average daily high per month, in Celsius (optional).
 # lat/lon are used only to estimate flights to surprise-trip destinations.
 # min_stay = shortest stay in days. Pinned blocks may be shorter, and a stay is
 # cut short to reach a pin only when no plan works otherwise.
@@ -56,8 +70,11 @@ name = "Dubai"
 min_stay = 5
 lat = 25.2
 lon = 55.3
-#          Jan  Feb  Mar  Apr  May  Jun   Jul   Aug   Sep  Oct  Nov  Dec
-monthly = [3.0, 3.0, -1.0, -2.0, -3.0, -3.0, -4.0, -4.0, -2.0, 1.0, 3.0, 3.0]
+#          Jan  Feb  Mar  Apr  May  Jun  Jul  Aug  Sep  Oct  Nov  Dec
+monthly = [3.0, 3.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 3.0, 3.0]
+# Average daily high, 2016-2025 (Open-Meteo historical data). Above 35C from
+# early May to mid October.
+high_c = [23.9, 24.9, 28.4, 32.5, 36.5, 39.5, 40.9, 40.9, 39.0, 35.1, 30.5, 26.4]
 
 [[cities]]
 id = "abudhabi"
@@ -66,7 +83,8 @@ min_stay = 1
 lat = 24.5
 lon = 54.4
 # Always slightly below Dubai, so it only appears when you pin it.
-monthly = [2.0, 2.0, -2.0, -3.0, -4.0, -4.0, -5.0, -5.0, -3.0, 0.0, 2.0, 2.0]
+monthly = [2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0]
+high_c = [24.4, 25.9, 30.0, 35.0, 39.3, 41.8, 43.1, 43.2, 41.1, 36.5, 31.2, 26.7]
 
 [[cities]]
 id = "canggu"
