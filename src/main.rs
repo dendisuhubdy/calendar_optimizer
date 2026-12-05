@@ -49,6 +49,10 @@ struct Args {
     #[arg(long, value_name = "N")]
     surprise: Option<usize>,
 
+    /// Put surprise trips on random dates instead of letting the optimizer choose.
+    #[arg(long, requires = "surprise")]
+    random_dates: bool,
+
     /// Seed for --surprise; reuse one to get the same trips again.
     #[arg(long, requires = "surprise")]
     seed: Option<u64>,
@@ -114,17 +118,27 @@ fn run(args: Args) -> Result<(), String> {
         now.map_or(1, |d| d.as_nanos() as u64 % 1_000_000)
     });
     let saved = cfg.trips.len();
-    // Random dates can clash with the rules (say, too little time left for SF),
+    // A draw can clash with the rules (say, a trip where the US visit had to be),
     // so redraw a few times before giving up. A fixed seed is tried only once.
     let attempts = if args.seed.is_some() { 1 } else { ATTEMPTS };
     for attempt in 0..attempts {
         let seed = seed + attempt;
         cfg.trips.truncate(saved);
-        let drawn = surprise::draw(&cfg, n, &mut surprise::Rng::new(seed))?;
+        let mut rng = surprise::Rng::new(seed);
+        let drawn = if args.random_dates {
+            surprise::draw(&cfg, n, &mut rng)?
+        } else {
+            // Plan without the new trips first, then fit them where they cost least.
+            let picks = surprise::pick(&cfg, n, &mut rng)?;
+            let base = cfg.problem()?;
+            let plan = solver::solve(&base).ok_or(INFEASIBLE)?.plan;
+            surprise::place(&cfg, &base, &plan, &picks)?
+        };
         cfg.trips.extend(drawn.iter().cloned());
         let problem = cfg.problem()?;
         let Some(solution) = solver::solve(&problem) else { continue };
-        println!("Surprise trips (seed {seed})");
+        let dates = if args.random_dates { "random dates" } else { "dates chosen by the optimizer" };
+        println!("Surprise trips (seed {seed}, {dates})");
         for t in &drawn {
             let c = countries::find(&t.country).expect("drawn from the table");
             println!("  {} to {}  {}, {}", t.from.format("%d %b"), t.to.format("%d %b %Y"), c.city, c.name);

@@ -157,7 +157,7 @@ fn surprise_draws_trips_and_save_persists_them() {
     let first = run(&config, &["--surprise", "1", "--seed", "5"]);
     assert!(first.status.success(), "{}", stderr(&first));
     let text = stdout(&first);
-    assert!(text.contains("Surprise trips (seed 5)") && text.contains("Not saved"), "{text}");
+    assert!(text.contains("Surprise trips (seed 5, dates chosen by the optimizer)") && text.contains("Not saved"), "{text}");
     assert!(text.contains("Countries: 2 of 196 covered, 194 to go."), "{text}");
     assert_eq!(std::fs::read_to_string(&config).unwrap().matches("[[trips]]").count(), 0);
 
@@ -233,4 +233,12 @@ fn flight_rows_show_time_at_the_connection() {
     assert!(text.contains("    10 Jan  Home -> Away via Singapore or Tokyo (1.5h stop), 4.0h total (2.5h flying)"), "{text}");
     let text = stdout(&run(&config, &["--own-jet", pin[0], pin[1]]));
     assert!(text.contains("    13 Jan  Away -> Home via Singapore or Tokyo (0.5h stop), 3.0h total (2.5h flying)"), "{text}");
+}
+
+#[test]
+fn random_dates_flag_restores_random_placement() {
+    let config = config_file("random_dates.toml", CONFIG);
+    let text = stdout(&run(&config, &["--surprise", "1", "--seed", "5", "--random-dates"]));
+    assert!(text.contains("Surprise trips (seed 5, random dates)"), "{text}");
+    assert_eq!(run(&config, &["--random-dates"]).status.code(), Some(2), "needs --surprise");
 }
